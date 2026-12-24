@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>canopysim studio</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#2a2e38; --ink:#ece6da; --muted:#9a948a; --accent:#d8a35d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 "DejaVu Sans", system-ui, sans-serif; }
+  header { display:flex; align-items:baseline; gap:14px; padding:18px 26px; border-bottom:1px solid var(--line); }
+  header h1 { margin:0; font:600 24px "DejaVu Serif", Georgia, serif; letter-spacing:.5px; }
+  header span { color:var(--muted); font-style:italic; }
+  main { display:grid; grid-template-columns: 320px 1fr; gap:22px; padding:22px 26px; }
+  aside { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:18px; }
+  label { display:block; color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.08em; margin:14px 0 6px; }
+  select, input[type=number] { width:100%; background:#0f1115; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:8px; }
+  input[type=range] { width:100%; accent-color: var(--accent); }
+  .row { display:flex; justify-content:space-between; }
+  .row output { color:var(--accent); font-variant-numeric: tabular-nums; }
+  .species { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .species button { background:#0f1115; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:8px 6px; cursor:pointer; text-align:left; font-size:12px; }
+  .species button small { display:block; color:var(--muted); font-style:italic; }
+  .species button.active { border-color:var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .stage { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:18px; display:flex; flex-direction:column; align-items:center; gap:14px; }
+  .view { position:relative; background:#000; border-radius:8px; overflow:hidden; max-width:100%; }
+  .view img { display:block; max-height:72vh; max-width:100%; }
+  .status { position:absolute; top:10px; right:12px; background:rgba(0,0,0,.55); padding:3px 9px; border-radius:99px; font-size:12px; color:var(--muted); }
+  .controls { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
+  button.act { background:#22262f; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:9px 16px; cursor:pointer; }
+  button.act.primary { background:var(--accent); color:#1a140c; border-color:var(--accent); font-weight:600; }
+  button.act:disabled { opacity:.5; cursor:progress; }
+  .check { display:flex; align-items:center; gap:8px; margin-top:14px; color:var(--ink); }
+  .hint { color:var(--muted); font-size:12px; margin-top:14px; }
+</style>
+</head>
+<body>
+<header><h1>canopysim studio</h1><span>procedural botanical trees &amp; foliage in wind</span></header>
+<main>
+  <aside>
+    <label>Species</label>
+    <div class="species" id="species"></div>
+
+    <label>Lighting / season</label>
+    <select id="lighting"></select>
+
+    <label><span class="row"><span>Wind strength</span><output id="windOut">1.00</output></span></label>
+    <input type="range" id="wind" min="0" max="3" step="0.05" value="1">
+
+    <label><span class="row"><span>Gustiness</span><output id="gustOut">0.50</output></span></label>
+    <input type="range" id="gustiness" min="0" max="1" step="0.02" value="0.5">
+
+    <label>Seed</label>
+    <div style="display:flex; gap:8px"><input type="number" id="seed" value=""><button class="act" id="randSeed" title="random seed">🎲</button></div>
+
+    <label><span class="row"><span>Branching depth</span><output id="depthOut">preset</output></span></label>
+    <input type="range" id="depth" min="2" max="8" step="1" value="5">
+    <label class="check"><input type="checkbox" id="depthPreset" checked> use preset depth</label>
+
+    <label><span class="row"><span>Foliage density</span><output id="densityOut">1.00</output></span></label>
+    <input type="range" id="density" min="0.2" max="2" step="0.05" value="1">
+
+    <label class="check"><input type="checkbox" id="particles" checked> drifting petals / leaves / snow</label>
+
+    <label>Export size</label>
+    <select id="size">
+      <option value="640x480">640 × 480</option>
+      <option value="960x720" selected>960 × 720</option>
+      <option value="1280x960">1280 × 960</option>
+      <option value="720x1280">720 × 1280 (vertical)</option>
+      <option value="1080x1920">1080 × 1920 (vertical)</option>
+      <option value="1920x1080">1920 × 1080</option>
+    </select>
+    <label><span class="row"><span>Duration (s)</span><output id="durOut">4</output></span></label>
+    <input type="range" id="duration" min="1" max="10" step="0.5" value="4">
+    <p class="hint">Preview frames are rendered by the local Python engine with the same hierarchical wind solver as the CLI.</p>
+  </aside>
+  <section class="stage">
+    <div class="view"><img id="preview" alt="preview"><div class="status" id="status">rendering…</div></div>
+    <div class="controls">
+      <button class="act" id="play">⏸ Pause</button>
+      <button class="act" id="still">Refresh still</button>
+      <button class="act primary" data-export="png">Export PNG</button>
+      <button class="act primary" data-export="gif">Export GIF</button>
+      <button class="act primary" data-export="mp4">Export MP4</button>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let preset = "sakura-breeze";
+let playing = true;
+let u = 0;
+let busy = false;
+let pending = false;
+let meta = null;
+
+function params(extra = {}) {
+  const [w, h] = $("size").value.split("x");
+  const p = new URLSearchParams({
+    preset, lighting: $("lighting").value, wind: $("wind").value, gustiness: $("gustiness").value,
+    seed: $("seed").value, density: $("density").value, particles: $("particles").checked ? "1" : "0",
+    duration: $("duration").value, fps: "12", w, h, ...extra,
+  });
+  if (!$("depthPreset").checked) p.set("depth", $("depth").value);
+  return p;
+}
+
+function labels() {
+  $("windOut").textContent = Number($("wind").value).toFixed(2);
+  $("gustOut").textContent = Number($("gustiness").value).toFixed(2);
+  $("densityOut").textContent = Number($("density").value).toFixed(2);
+  $("durOut").textContent = $("duration").value;
+  $("depthOut").textContent = $("depthPreset").checked ? "preset" : $("depth").value;
+}
+
+async function frame() {
+  if (busy) { pending = true; return; }
+  busy = true;
+  $("status").textContent = "rendering…";
+  const url = "/api/frame.png?" + params({ u: u.toFixed(3), pw: "440" }).toString();
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(await res.text());
+    const blob = await res.blob();
+    const old = $("preview").src;
+    $("preview").src = URL.createObjectURL(blob);
+    if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+    $("status").textContent = playing ? "live" : "paused";
+  } catch (e) {
+    $("status").textContent = "error: " + e.message;
+  }
+  busy = false;
+  if (pending) { pending = false; frame(); }
+  else if (playing) { u = (u + 1 / 36) % 1; setTimeout(frame, 30); }
+}
+
+function restart() { labels(); frame(); }
+
+async function init() {
+  meta = await (await fetch("/api/meta")).json();
+  const box = $("species");
+  for (const p of meta.presets) {
+    const b = document.createElement("button");
+    b.innerHTML = p.title + "<small>" + p.latin + "</small>";
+    b.dataset.key = p.key;
+    b.onclick = () => { preset = p.key; $("seed").value = ""; document.querySelectorAll(".species button").forEach(x => x.classList.toggle("active", x.dataset.key === preset)); restart(); };
+    if (p.key === preset) b.classList.add("active");
+    box.appendChild(b);
+  }
+  for (const l of meta.lighting) { const o = document.createElement("option"); o.value = l; o.textContent = l; $("lighting").appendChild(o); }
+  document.querySelectorAll("input, select").forEach(el => el.addEventListener("input", restart));
+  $("randSeed").onclick = () => { $("seed").value = Math.floor(Math.random() * 100000); restart(); };
+  $("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "⏸ Pause" : "▶ Play"; if (playing) frame(); else $("status").textContent = "paused"; };
+  $("still").onclick = () => frame();
+  document.querySelectorAll("[data-export]").forEach(btn => btn.onclick = async () => {
+    const ext = btn.dataset.export;
+    const wasPlaying = playing; playing = false;
+    document.querySelectorAll("[data-export]").forEach(b => b.disabled = true);
+    btn.textContent = "Rendering…";
+    try {
+      const p = params({ fps: ext === "gif" ? "15" : "24" });
+      const res = await fetch("/api/export." + ext + "?" + p.toString());
+      if (!res.ok) throw new Error(await res.text());
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(await res.blob());
+      a.download = "canopysim-" + preset + "." + ext;
+      a.click();
+    } catch (e) { alert("Export failed: " + e.message); }
+    btn.textContent = "Export " + ext.toUpperCase();
+    document.querySelectorAll("[data-export]").forEach(b => b.disabled = false);
+    playing = wasPlaying; if (playing) frame();
+  });
+  labels();
+  frame();
+}
+init();
+</script>
+</body>
+</html>
