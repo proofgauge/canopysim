@@ -10,6 +10,7 @@ recorded loop is seamless.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -96,7 +97,16 @@ class WindSolver:
         return float(self.field.signal(u)) * self.wind
 
     def simulate(self, frames: int, fps: float, warmup_loops: int = 3) -> list[MotionFrame]:
-        """Sample phases i / frames of one loop, starting exactly at phase zero.
+        """Return independent motion snapshots for callers that require random access."""
+        return list(self.iter_motion(frames, fps, warmup_loops))
+
+    def motion_at(self, frames: int, fps: float, index: int, warmup_loops: int = 3) -> MotionFrame:
+        """Integrate to a single sample without allocating other snapshots."""
+        return next(self.iter_motion(frames, fps, warmup_loops, start=index))
+
+    def iter_motion(self, frames: int, fps: float, warmup_loops: int = 3, *,
+                    start: int = 0) -> Iterator[MotionFrame]:
+        """Sample phases i / frames of one loop, starting at the requested index.
 
         The physical integration step depends on loop duration alone. The
         playback clock can round to a whole frame without changing the wind
@@ -104,12 +114,16 @@ class WindSolver:
         """
         if not isinstance(frames, int) or frames < 1 or not math.isfinite(fps) or fps <= 0:
             raise ValueError("frames must be a positive integer and fps finite and positive")
+        if type(start) is not int or not 0 <= start < frames:
+            raise ValueError("motion index must be within the loop")
         if not isinstance(warmup_loops, int) or warmup_loops < 0:
             raise ValueError("warmup_loops must be a non-negative integer")
         branches = self.tree.branches
         n = len(branches)
         if self.wind == 0:
-            return [MotionFrame(np.zeros(n), np.zeros(n), 0.0) for _ in range(frames)]
+            for _ in range(start, frames):
+                yield MotionFrame(np.zeros(n), np.zeros(n), 0.0)
+            return
 
         # A final, fixed zero entry represents the trunk's missing parent (-1).
         parents = np.array([b.parent for b in branches])
@@ -142,10 +156,9 @@ class WindSolver:
         level = np.array([min(1.0, 0.25 + 0.25 * b.level) * (1.6 if b.kind == "strand" else 1.0)
                           for b in branches])
         level[roots] = 0
-        out: list[MotionFrame] = []
         step = 0
         previous = theta[:-1].copy()
-        for i in range(frames):
+        for i in range(start, frames):
             # Interpolate the two integration samples bracketing this exact phase.
             target, remainder = divmod(i * steps, frames)
             while step < target + bool(remainder):
@@ -159,8 +172,7 @@ class WindSolver:
             w = self.wind_at(u * self.loop_seconds)
             flutter = np.sin(2 * math.pi * cycles * u + self.phase)
             amp = 0.035 * self.tree.species.flutter * (0.35 * min(1, self.wind) + 0.65 * min(1.5, abs(w)))
-            out.append(MotionFrame(angle, flutter * amp * level, w))
-        return out
+            yield MotionFrame(angle, flutter * amp * level, w)
 
 
 def _rot_about(px: float, py: float, a: float) -> np.ndarray:

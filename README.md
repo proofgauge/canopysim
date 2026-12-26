@@ -121,6 +121,22 @@ Opens a local dark-mode page (stdlib `http.server`, no extra dependencies) with 
 
 Pause the preview before saving a PNG to capture the displayed phase. The preview and PNG share a 12 fps timeline. GIF and MP4 sample a complete cycle at 15 and 24 fps respectively. Different output sizes can change rasterisation details.
 
+## Working with long loops
+
+Use `iter_frames(spec)` for sequential export and `render_still(spec, t)` for a
+single frame. Both stream branch motion. When working directly with a scene,
+`scene.solver.iter_motion(frames, fps, start=0)` yields one snapshot at a time.
+`scene.solver.motion_at(frames, fps, index)` integrates to a single zero-based
+index. The existing `simulate` API intentionally returns the full list.
+
+Studio caches up to two scenes. When motion vectors alone exceed 8 MiB
+per scene it calculates the requested phase on demand. Scrubbing such a
+loop can take longer because wind integration still starts at the beginning.
+Exports use temporary PNG files and need space for the sequence.
+`save_animation` accepts same-size RGB arrays of normalized floats or uint8.
+Run `python -m pytest -q tests/test_streaming.py` for the streaming and
+file preservation checks.
+
 ## Development
 
 ```bash

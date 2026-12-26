@@ -64,6 +64,12 @@ class RenderSpec:
             raise ValueError("wind must be between 0 and 3")
         if not 0.0 <= self.gustiness <= 1.0:
             raise ValueError("gustiness must be between 0 and 1")
+        for field in ("seed", "depth", "width", "height"):
+            value = getattr(self, field)
+            if value is None and field in ("depth", "seed"):
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+                raise ValueError(f"{field} must be an integer")
         if self.depth is not None and not 2 <= self.depth <= 8:
             raise ValueError("depth must be between 2 and 8")
         if self.width < 64 or self.height < 64 or self.width > 4096 or self.height > 4096:
@@ -626,15 +632,14 @@ def render_still(spec: RenderSpec, t: float = 0.6) -> np.ndarray:
     frames = max(1, round(spec.duration * spec.fps))
     idx = phase_index(t, frames)
     scene = Scene(spec)
-    return loop_frame(scene, scene.solver.simulate(frames, spec.fps), idx)
+    return render_frame(scene, scene.solver.motion_at(frames, spec.fps, idx), spec.duration * (idx / frames))
 
 
 def iter_frames(spec: RenderSpec):
     scene = Scene(spec)
     frames = max(1, round(spec.duration * spec.fps))
-    motion = scene.solver.simulate(frames, spec.fps)
-    for i in range(frames):
-        yield loop_frame(scene, motion, i)
+    for i, motion in enumerate(scene.solver.iter_motion(frames, spec.fps)):
+        yield render_frame(scene, motion, spec.duration * (i / frames))
 
 
 def ffmpeg_available() -> bool:
@@ -642,6 +647,7 @@ def ffmpeg_available() -> bool:
 
 
 def save_animation(frames: Iterable[np.ndarray], output: str | Path, fps: float) -> Path:
+    """Write consistent H×W RGB frames as normalized floats or exact uint8 samples."""
     out = Path(output)
     out.parent.mkdir(parents=True, exist_ok=True)
     suffix = out.suffix.lower()
@@ -657,12 +663,22 @@ def save_animation(frames: Iterable[np.ndarray], output: str | Path, fps: float)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".canopysim-") as td:
         staged = Path(td) / ("result" + suffix)
         count = 0
+        shape = None
         for i, f in enumerate(frames):
+            if f.ndim != 3 or f.shape[2] != 3 or not f.size or (shape and f.shape != shape):
+                raise ValueError(f"frame {i} must be RGB with consistent dimensions")
+            shape = f.shape
+            if f.dtype == np.uint8:
+                pixels = f
+            elif f.dtype.kind == "f" and np.isfinite(f).all():
+                pixels = to_uint8(f)
+            else:
+                raise ValueError(f"frame {i} must contain finite floats or uint8 RGB")
             if suffix == ".png":
-                Image.fromarray(to_uint8(f)).save(staged)
+                Image.fromarray(pixels).save(staged)
                 staged.replace(out)
                 return out
-            Image.fromarray(to_uint8(f)).save(Path(td) / f"frame_{i:05d}.png", compress_level=1)
+            Image.fromarray(pixels).save(Path(td) / f"frame_{i:05d}.png", compress_level=1)
             count += 1
         if not count:
             raise ValueError("empty frame sequence")
