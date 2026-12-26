@@ -17,6 +17,7 @@
   select, input[type=number] { width:100%; background:#0f1115; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:8px; }
   input[type=range] { width:100%; accent-color: var(--accent); }
   .row { display:flex; justify-content:space-between; }
+  .row label { margin: 0; }
   .row output { color:var(--accent); font-variant-numeric: tabular-nums; }
   .species { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
   .species button { background:#0f1115; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:8px 6px; cursor:pointer; text-align:left; font-size:12px; }
@@ -32,6 +33,16 @@
   button.act:disabled { opacity:.5; cursor:progress; }
   .check { display:flex; align-items:center; gap:8px; margin-top:14px; color:var(--ink); }
   .hint { color:var(--muted); font-size:12px; margin-top:14px; }
+
+@media (max-width: 920px) {
+  header { flex-wrap: wrap; gap: 8px; padding: 14px; }
+  main { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 12px; }
+  aside, .stage { padding: 12px; }
+  .species { grid-template-columns: repeat(auto-fit, minmax(min(132px, 100%), 1fr)); }
+  .row, .controls { flex-wrap: wrap; }
+  input, select, .species > * { min-width: 0; }
+  .view img { height: auto; }
+}
 </style>
 </head>
 <body>
@@ -41,28 +52,28 @@
     <label>Species</label>
     <div class="species" id="species"></div>
 
-    <label>Lighting / season</label>
+    <label for="lighting">Lighting / season</label>
     <select id="lighting"></select>
 
-    <label><span class="row"><span>Wind strength</span><output id="windOut">1.00</output></span></label>
+    <div class="row"><label for="wind">Wind strength</label><output for="wind" id="windOut">1.00</output></div>
     <input type="range" id="wind" min="0" max="3" step="0.05" value="1">
 
-    <label><span class="row"><span>Gustiness</span><output id="gustOut">0.50</output></span></label>
+    <div class="row"><label for="gustiness">Gustiness</label><output for="gustiness" id="gustOut">0.50</output></div>
     <input type="range" id="gustiness" min="0" max="1" step="0.02" value="0.5">
 
-    <label>Seed</label>
+    <label for="seed">Seed</label>
     <div style="display:flex; gap:8px"><input type="number" id="seed" value=""><button class="act" id="randSeed" title="random seed">🎲</button></div>
 
-    <label><span class="row"><span>Branching depth</span><output id="depthOut">preset</output></span></label>
+    <div class="row"><label for="depth">Branching depth</label><output for="depth" id="depthOut">preset</output></div>
     <input type="range" id="depth" min="2" max="8" step="1" value="5">
     <label class="check"><input type="checkbox" id="depthPreset" checked> use preset depth</label>
 
-    <label><span class="row"><span>Foliage density</span><output id="densityOut">1.00</output></span></label>
+    <div class="row"><label for="density">Foliage density</label><output for="density" id="densityOut">1.00</output></div>
     <input type="range" id="density" min="0.2" max="2" step="0.05" value="1">
 
     <label class="check"><input type="checkbox" id="particles" checked> drifting petals / leaves / snow</label>
 
-    <label>Export size</label>
+    <label for="size">Export size</label>
     <select id="size">
       <option value="640x480">640 × 480</option>
       <option value="960x720" selected>960 × 720</option>
@@ -71,7 +82,7 @@
       <option value="1080x1920">1080 × 1920 (vertical)</option>
       <option value="1920x1080">1920 × 1080</option>
     </select>
-    <label><span class="row"><span>Duration (s)</span><output id="durOut">4</output></span></label>
+    <div class="row"><label for="duration">Duration (s)</label><output for="duration" id="durOut">4</output></div>
     <input type="range" id="duration" min="1" max="10" step="0.5" value="4">
     <p class="hint">Preview frames are rendered by the local Python engine with the same hierarchical wind solver as the CLI.</p>
   </aside>
