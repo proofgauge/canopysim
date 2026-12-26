@@ -49,8 +49,14 @@ class WindSolver:
         loop_seconds: float = 4.0,
     ) -> None:
         self.tree = tree
-        self.wind = float(max(0.0, wind))
-        self.gustiness = float(np.clip(gustiness, 0.0, 1.0))
+        if not math.isfinite(wind) or wind < 0:
+            raise ValueError("wind must be finite and non-negative")
+        if not 0 <= gustiness <= 1:
+            raise ValueError("gustiness must be between 0 and 1")
+        if not math.isfinite(loop_seconds) or loop_seconds <= 0:
+            raise ValueError("loop_seconds must be finite and positive")
+        self.wind = float(wind)
+        self.gustiness = float(gustiness)
         self.loop_seconds = float(loop_seconds)
         self.field = PeriodicWind(seed, self.gustiness)
         rng = rng_for(seed, 303)
@@ -90,42 +96,70 @@ class WindSolver:
         return float(self.field.signal(u)) * self.wind
 
     def simulate(self, frames: int, fps: float, warmup_loops: int = 3) -> list[MotionFrame]:
-        """Integrate the coupled system and return ``frames`` states covering one loop."""
-        n = len(self.tree.branches)
-        parents = np.array([b.parent for b in self.tree.branches])
-        theta = np.zeros(n)
-        vel = np.zeros(n)
-        steps_per_frame = max(2, int(math.ceil((1.0 / fps) / 0.004)))
-        dt = 1.0 / (fps * steps_per_frame)
+        """Sample phases i / frames of one loop, starting exactly at phase zero.
+
+        The physical integration step depends on loop duration alone. The
+        playback clock can round to a whole frame without changing the wind
+        period. Warm-up uses whole periods and allows short loops to settle.
+        """
+        if not isinstance(frames, int) or frames < 1 or not math.isfinite(fps) or fps <= 0:
+            raise ValueError("frames must be a positive integer and fps finite and positive")
+        if not isinstance(warmup_loops, int) or warmup_loops < 0:
+            raise ValueError("warmup_loops must be a non-negative integer")
+        branches = self.tree.branches
+        n = len(branches)
+        if self.wind == 0:
+            return [MotionFrame(np.zeros(n), np.zeros(n), 0.0) for _ in range(frames)]
+
+        # A final, fixed zero entry represents the trunk's missing parent (-1).
+        parents = np.array([b.parent for b in branches])
+        roots = np.array([b.index for b in branches if b.kind == "root"], dtype=int)
+        theta, vel = np.zeros(n + 1), np.zeros(n + 1)
+        stiffness = self.omega**2
+        damping = 2 * self.zeta * self.omega
+        drag = self.gain * self.exposure * 3.0
+        steps = max(1, math.ceil(self.loop_seconds / 0.004))
+        dt = self.loop_seconds / steps
+        wind = self.field.signal(np.arange(1, steps + 1) / steps) * self.wind
+        pressure = wind * np.abs(wind)
+        if warmup_loops:
+            warmup_loops = max(warmup_loops, math.ceil(6.0 / self.loop_seconds))
+
+        def advance(load: float) -> None:
+            target = drag * load - 0.30 * theta[parents]
+            acc = stiffness * (target - theta[:-1]) - damping * vel[:-1]
+            acc -= 0.25 * vel[parents] * self.omega
+            acc[roots] = 0.0
+            vel[:-1] += acc * dt
+            theta[:-1] += vel[:-1] * dt
+            np.clip(theta, -0.35, 0.35, out=theta)
+
+        for _ in range(warmup_loops):
+            for load in pressure:
+                advance(load)
+
+        cycles = np.maximum(1, np.round(self.fk * 0.45 * self.loop_seconds))
+        level = np.array([min(1.0, 0.25 + 0.25 * b.level) * (1.6 if b.kind == "strand" else 1.0)
+                          for b in branches])
+        level[roots] = 0
         out: list[MotionFrame] = []
-        total_frames = frames * (warmup_loops + 1)
-        flutter_amt = self.tree.species.flutter
-        for f in range(total_frames):
-            for s in range(steps_per_frame):
-                t = (f + (s + 1) / steps_per_frame) / fps
-                w = self.wind_at(t)
-                # quadratic drag with sign
-                press = w * abs(w) ** 0.5 if abs(w) > 0 else 0.0
-                parent_theta = np.where(parents >= 0, theta[np.clip(parents, 0, None)], 0.0)
-                parent_vel = np.where(parents >= 0, vel[np.clip(parents, 0, None)], 0.0)
-                target = self.gain * press * self.exposure * 3.0 - 0.30 * parent_theta
-                acc = self.omega**2 * (target - theta) - 2 * self.zeta * self.omega * vel
-                # inertial coupling: parent acceleration drags children behind (phase lag)
-                acc -= 0.25 * parent_vel * self.omega
-                vel += acc * dt
-                theta += vel * dt
-                np.clip(theta, -0.35, 0.35, out=theta)
-            if f >= frames * warmup_loops:
-                t = (f + 1) / fps
-                u = (t / self.loop_seconds) % 1.0
-                w = self.wind_at(t)
-                # integer number of flutter cycles per loop keeps the loop seamless
-                cyc = np.maximum(1, np.round(self.fk * 0.45 * self.loop_seconds))
-                flut = np.sin(2 * math.pi * cyc * u + self.phase)
-                amp = 0.035 * flutter_amt * (0.35 + 0.65 * min(1.5, abs(w)))
-                level_scale = np.array([min(1.0, 0.25 + 0.25 * b.level) * (1.6 if b.kind == "strand" else 1.0)
-                                        for b in self.tree.branches])
-                out.append(MotionFrame(theta=theta.copy(), flutter=flut * amp * level_scale, wind=w))
+        step = 0
+        previous = theta[:-1].copy()
+        for i in range(frames):
+            # Interpolate the two integration samples bracketing this exact phase.
+            target, remainder = divmod(i * steps, frames)
+            while step < target + bool(remainder):
+                previous[:] = theta[:-1]
+                advance(pressure[step])
+                step += 1
+            angle = theta[:-1].copy()
+            if remainder:
+                angle = previous + (angle - previous) * (remainder / frames)
+            u = i / frames
+            w = self.wind_at(u * self.loop_seconds)
+            flutter = np.sin(2 * math.pi * cycles * u + self.phase)
+            amp = 0.035 * self.tree.species.flutter * (0.35 * min(1, self.wind) + 0.65 * min(1.5, abs(w)))
+            out.append(MotionFrame(angle, flutter * amp * level, w))
         return out
 
 
@@ -153,11 +187,10 @@ def deform(tree: Tree, motion: MotionFrame | None) -> tuple[list[np.ndarray], li
         if b.parent < 0:
             base_parent = b.pts[0]
             parent_aff = np.eye(3)
-            parent_rot = 0.0
         else:
-            parent_aff = affines[b.parent]
+            # Exposed roots attach at the trunk pivot but stay fixed to the rock.
+            parent_aff = np.eye(3) if b.kind == "root" else affines[b.parent]
             base_parent = polys[b.parent][b.attach]
-            parent_rot = 0.0
         # map rest points through the parent chain first
         pts_h = np.c_[b.pts, np.ones(len(b.pts))]
         moved = (parent_aff @ pts_h.T).T[:, :2]
@@ -174,7 +207,6 @@ def deform(tree: Tree, motion: MotionFrame | None) -> tuple[list[np.ndarray], li
         tshift[0, 2], tshift[1, 2] = shift
         affines[b.index] = r @ tshift @ parent_aff
         polys[b.index] = moved
-        _ = parent_rot
     return polys, affines
 
 

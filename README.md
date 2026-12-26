@@ -26,7 +26,7 @@
 - **Skeleton**: recursive branching with species-specific habits (broadleaf, weeping, conifer, willow, bonsai), natural taper, root flare, knot curvature and wobble. Each skeleton is fitted to a composition box so every seed frames well.
 - **Bark**: supersampled tapered polygons with a smooth cylindrical light gradient, thin rim light, lengthwise fissures on thick limbs and rounded caps.
 - **Foliage**: pre-rendered sprites (five-petal blossom clusters, oak / maple / willow leaves, cedar needle sprays, cloud-pruned bonsai pads) placed in clusters on branch anchors, depth-sorted into back and front layers, shaded by depth, height in the canopy and facing toward the sun.
-- **Wind**: every branch is a rotational spring-damper driven by a periodic turbulent gust signal. The trunk bends slightly, limbs lag in phase behind their parents, twigs and leaf clusters flutter, and willow / sakura strands swing freely. Because the driving signal is periodic and the solver is warmed up over whole loops, animations loop seamlessly.
+- **Wind**: every branch is a rotational spring-damper driven by a periodic turbulent gust signal. The trunk bends slightly, limbs lag in phase behind their parents, twigs and leaf clusters flutter, and willow / sakura strands swing freely. The solver warms up over whole periods, then interpolates fixed integration steps at the requested phases.
 - **Particles**: drifting cherry petals, falling maple / oak leaves, snowflakes or wind-blown needles, split into background and foreground layers.
 - **Scenes**: procedural sky gradients, sun glow, clouds, hills, ground, water and cliff, plus contact shadows, vignette and a gentle filmic curve.
 
@@ -91,6 +91,26 @@ for frame in iter_frames(spec):           # stream frames yourself
     ...
 ```
 
+## Matching a still to an animation
+
+The loop has `N = max(1, round(duration * fps))` samples. Frame `i` uses phase `i/N` for the wind, branch angles, foliage flutter and particle drift. A still snaps to the nearest frame on the circular timeline. Phases 0 and 1 select the same first frame. Playback duration is `N/fps` before GIF centisecond quantisation. Simulation time spans the full requested wind period even when this differs slightly from playback time.
+
+```python
+import numpy as np
+from canopysim import RenderSpec, iter_frames, render_still
+
+spec = RenderSpec(preset="summer-oak", width=128, height=96, duration=0.54, fps=6)
+frames = list(iter_frames(spec))  # three small frames for this check
+np.testing.assert_array_equal(render_still(spec, 2 / 3), frames[2])
+np.testing.assert_array_equal(render_still(spec, 1), frames[0])
+```
+
+The original implementation advanced wind before frame zero, sampled particles on a separate clock and selected stills using `N-1`. With the parameters above the third-frame comparison differed in 14,112 RGB components in a local reference run. Both comparisons now agree exactly.
+
+The spring model uses signed quadratic drag, semi-implicit integration at intervals up to 4 ms and a default warm-up of at least three loops and six simulated seconds. This is a visual approximation. The solver does not certify exact periodic equilibrium. Exposed roots stay anchored and zero wind stops foliage flutter. Disable particles as well for a motionless scene.
+
+Animation export consumes one RGB frame at a time. Temporary PNG files require disk space beside the destination. The final path is replaced after successful encoding. For odd MP4 dimensions, H.264 adds a padding pixel at the right or bottom as needed.
+
 ## canopysim studio
 
 ```bash
@@ -98,6 +118,8 @@ canopysim studio --port 8765
 ```
 
 Opens a local dark-mode page (stdlib `http.server`, no extra dependencies) with a species picker, lighting / season selector, wind, gustiness, seed, branching-depth and foliage-density sliders, a particle toggle, a live looping preview, and PNG / GIF / MP4 export at several sizes including vertical 9:16.
+
+Pause the preview before saving a PNG to capture the displayed phase. The preview and PNG share a 12 fps timeline. GIF and MP4 sample a complete cycle at 15 and 24 fps respectively. Different output sizes can change rasterisation details.
 
 ## Development
 

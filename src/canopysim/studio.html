@@ -90,7 +90,7 @@
 const $ = (id) => document.getElementById(id);
 let preset = "sakura-breeze";
 let playing = true;
-let u = 0;
+let u = 0, shownPhase = 0;
 let busy = false;
 let pending = false;
 let meta = null;
@@ -118,11 +118,13 @@ async function frame() {
   if (busy) { pending = true; return; }
   busy = true;
   $("status").textContent = "rendering…";
-  const url = "/api/frame.png?" + params({ u: u.toFixed(3), pw: "440" }).toString();
+  const phase = u;
+  const url = "/api/frame.png?" + params({ u: phase, pw: "440" }).toString();
   try {
     const res = await fetch(url);
     if (!res.ok) throw new Error(await res.text());
     const blob = await res.blob();
+    shownPhase = phase;
     const old = $("preview").src;
     $("preview").src = URL.createObjectURL(blob);
     if (old.startsWith("blob:")) URL.revokeObjectURL(old);
@@ -132,7 +134,7 @@ async function frame() {
   }
   busy = false;
   if (pending) { pending = false; frame(); }
-  else if (playing) { u = (u + 1 / 36) % 1; setTimeout(frame, 30); }
+  else if (playing) { u = (phase + 1 / Math.round(12 * Number($("duration").value))) % 1; setTimeout(() => { if (playing) frame(); }, 30); }
 }
 
 function restart() { labels(); frame(); }
@@ -159,13 +161,14 @@ async function init() {
     document.querySelectorAll("[data-export]").forEach(b => b.disabled = true);
     btn.textContent = "Rendering…";
     try {
-      const p = params({ fps: ext === "gif" ? "15" : "24" });
+      const p = params({ u: shownPhase, fps: ext === "png" ? "12" : ext === "gif" ? "15" : "24" });
       const res = await fetch("/api/export." + ext + "?" + p.toString());
       if (!res.ok) throw new Error(await res.text());
       const a = document.createElement("a");
       a.href = URL.createObjectURL(await res.blob());
-      a.download = "canopysim-" + preset + "." + ext;
+      a.download = "canopysim-" + p.get("preset") + "." + ext;
       a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     } catch (e) { alert("Export failed: " + e.message); }
     btn.textContent = "Export " + ext.toUpperCase();
     document.querySelectorAll("[data-export]").forEach(b => b.disabled = false);

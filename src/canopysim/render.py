@@ -6,6 +6,7 @@ import math
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -608,61 +609,89 @@ def to_uint8(img: np.ndarray) -> np.ndarray:
     return (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
 
 
+def phase_index(t: float, frames: int) -> int:
+    """Snap a normalised phase to the nearest frame on a circular timeline."""
+    if not 0 <= t <= 1:
+        raise ValueError("still time must be between 0 and 1")
+    return math.floor(t * frames + 0.5) % frames
+
+
+def loop_frame(scene: Scene, motion: list[MotionFrame], index: int) -> np.ndarray:
+    """Keep particle time and branch motion on the same clock."""
+    return render_frame(scene, motion[index], scene.spec.duration * (index / len(motion)))
+
+
 def render_still(spec: RenderSpec, t: float = 0.6) -> np.ndarray:
+    spec.validate()
+    frames = max(1, round(spec.duration * spec.fps))
+    idx = phase_index(t, frames)
     scene = Scene(spec)
-    frames = max(1, int(round(spec.duration * spec.fps)))
-    motion = scene.solver.simulate(frames, spec.fps)
-    idx = int(np.clip(round(t * (frames - 1)), 0, frames - 1))
-    return render_frame(scene, motion[idx], t * spec.duration)
+    return loop_frame(scene, scene.solver.simulate(frames, spec.fps), idx)
 
 
 def iter_frames(spec: RenderSpec):
     scene = Scene(spec)
-    frames = max(1, int(round(spec.duration * spec.fps)))
+    frames = max(1, round(spec.duration * spec.fps))
     motion = scene.solver.simulate(frames, spec.fps)
     for i in range(frames):
-        yield render_frame(scene, motion[i], i / spec.fps)
+        yield loop_frame(scene, motion, i)
 
 
 def ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
-def save_animation(frames: list[np.ndarray], output: str | Path, fps: float) -> Path:
+def save_animation(frames: Iterable[np.ndarray], output: str | Path, fps: float) -> Path:
     out = Path(output)
     out.parent.mkdir(parents=True, exist_ok=True)
     suffix = out.suffix.lower()
-    if suffix == ".png":
-        Image.fromarray(to_uint8(frames[0])).save(out)
-        return out
-    if suffix not in (".gif", ".mp4"):
+    if suffix not in (".png", ".gif", ".mp4"):
         raise ValueError("output must end with .png, .gif or .mp4")
-    if not ffmpeg_available():
+    if out.is_symlink() or (out.exists() and not out.is_file()):
+        raise ValueError("output must be a regular file")
+    if not 1 <= fps <= 60:
+        raise ValueError("fps must be between 1 and 60")
+    if suffix != ".png" and not ffmpeg_available():
         raise RuntimeError("ffmpeg was not found on PATH; install ffmpeg for GIF/MP4 output")
-    with tempfile.TemporaryDirectory() as td:
+    # Consume a single-pass stream. Keep the previous file intact on error.
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".canopysim-") as td:
+        staged = Path(td) / ("result" + suffix)
+        count = 0
         for i, f in enumerate(frames):
-            Image.fromarray(to_uint8(f)).save(Path(td) / f"frame_{i:05d}.png")
+            if suffix == ".png":
+                Image.fromarray(to_uint8(f)).save(staged)
+                staged.replace(out)
+                return out
+            Image.fromarray(to_uint8(f)).save(Path(td) / f"frame_{i:05d}.png", compress_level=1)
+            count += 1
+        if not count:
+            raise ValueError("empty frame sequence")
         seq = str(Path(td) / "frame_%05d.png")
         if suffix == ".gif":
             vf = ("split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];"
                   "[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle")
-            cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", seq, "-vf", vf, "-loop", "0", str(out)]
+            delay = math.floor(100 * count / fps + 0.5) - math.floor(100 * (count - 1) / fps + 0.5)
+            cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", seq, "-vf", vf,
+                   "-loop", "0", "-final_delay", str(delay), str(staged)]
         else:
             cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", seq, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                    "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                   str(out)]
-        subprocess.run(cmd, check=True, capture_output=True)
+                   str(staged)]
+        try:
+            subprocess.run(cmd, check=True, capture_output=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError("ffmpeg failed: " + (exc.stderr or b"").decode(errors="replace")) from exc
+        if not staged.exists() or not staged.stat().st_size:
+            raise RuntimeError("ffmpeg produced no output")
+        staged.replace(out)
     return out
 
 
 def render_to_file(spec: RenderSpec, output: str | Path, still_t: float = 0.6) -> Path:
-    out = Path(output)
-    if out.suffix.lower() == ".png":
-        out.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(to_uint8(render_still(spec, still_t))).save(out)
-        return out
-    frames = list(iter_frames(spec))
-    return save_animation(frames, out, spec.fps)
+    spec.validate()
+    if Path(output).suffix.lower() == ".png":
+        return save_animation([render_still(spec, still_t)], output, spec.fps)
+    return save_animation(iter_frames(spec), output, spec.fps)
 
 
 _ = (replace, PRESET_NAMES)

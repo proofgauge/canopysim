@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from canopysim.presets import PRESET_NAMES, get_species
-from canopysim.render import RenderSpec, Scene, render_frame, to_uint8
+from canopysim.render import RenderSpec, render_still, to_uint8
 
 _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
@@ -55,11 +55,7 @@ def render_sheet(tile_width: int = 480, tile_height: int = 640, seed: int | None
     for i, key in enumerate(PRESET_NAMES):
         sp = get_species(key)
         spec = RenderSpec(preset=key, seed=seed, width=tile_width, height=tile_height, fps=12, duration=4.0)
-        scene = Scene(spec)
-        frames = 48
-        motion = scene.solver.simulate(frames, 12)
-        idx = int(round(t * (frames - 1)))
-        tile = Image.fromarray(to_uint8(render_frame(scene, motion[idx], idx / 12)))
+        tile = Image.fromarray(to_uint8(render_still(spec, t)))
         c, r = i % cols, i // cols
         x = margin + c * (tile_width + gap)
         y = header + r * (tile_height + caption + gap)

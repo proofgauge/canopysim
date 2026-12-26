@@ -192,7 +192,8 @@ def test_scene_render_frame_rest():
 def test_png_output(tmp_path: Path):
     out = render_to_file(RenderSpec(preset="summer-oak", **SMALL), tmp_path / "oak.png")
     assert out.exists()
-    assert Image.open(out).size == (160, 200)
+    with Image.open(out) as image:
+        assert image.size == (160, 200)
 
 
 @pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg required")
@@ -210,7 +211,8 @@ def test_bad_output_extension(tmp_path: Path):
 def test_cli_render_png(tmp_path: Path):
     out = tmp_path / "cli.png"
     assert main(["render", "-p", "winter-pine", "-r", "160x200", "--fps", "6", "--duration", "1", "-o", str(out)]) == 0
-    assert Image.open(out).size == (160, 200)
+    with Image.open(out) as image:
+        assert image.size == (160, 200)
 
 
 def test_cli_invalid_returns_error(tmp_path: Path):
@@ -228,8 +230,8 @@ def test_cli_presets(capsys):
 def test_cli_sheet(tmp_path: Path):
     out = tmp_path / "sheet.png"
     assert main(["sheet", "--tile", "90x120", "-o", str(out)]) == 0
-    im = Image.open(out)
-    assert im.size[0] > 270 and im.size[1] > 240
+    with Image.open(out) as im:
+        assert im.size[0] > 270 and im.size[1] > 240
 
 
 @pytest.fixture
@@ -264,9 +266,11 @@ def test_studio_export_png(studio_server):
     res = urllib.request.urlopen(studio_server + "/api/export.png?preset=weeping-willow&w=160&h=200&fps=6&duration=1")
     assert "attachment" in res.headers.get("Content-Disposition", "")
     assert res.headers["Content-Type"] == "image/png"
+    res.close()
 
 
 def test_studio_404(studio_server):
     with pytest.raises(urllib.error.HTTPError) as e:
         urllib.request.urlopen(studio_server + "/nope")
     assert e.value.code == 404
+    e.value.close()
