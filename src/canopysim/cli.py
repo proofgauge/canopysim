@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
             from canopysim.studio import launch_studio
 
             launch_studio(a.host, a.port, open_browser=not a.no_browser)
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         print(f"canopysim: error: {exc}", file=sys.stderr)
         return 2
     return 0

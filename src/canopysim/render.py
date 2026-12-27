@@ -6,7 +6,10 @@ import math
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -55,6 +58,13 @@ class RenderSpec:
     def resolved_seed(self) -> int:
         return get_species(self.preset).default_seed if self.seed is None else int(self.seed)
 
+    def frame_count(self) -> int:
+        """Round the decimal playback request to whole frames, with ties to even."""
+        self.validate()
+        # Binary multiplication can turn 0.7 * 45 into 31.499999999999996.
+        samples = Fraction(str(self.duration)) * Fraction(str(self.fps))
+        return max(1, round(samples))
+
     def validate(self) -> None:
         get_species(self.preset)
         if self.lighting not in LIGHTING_MODES:
@@ -63,6 +73,12 @@ class RenderSpec:
             raise ValueError("wind must be between 0 and 3")
         if not 0.0 <= self.gustiness <= 1.0:
             raise ValueError("gustiness must be between 0 and 1")
+        for field in ("seed", "depth", "width", "height"):
+            value = getattr(self, field)
+            if value is None and field in ("depth", "seed"):
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+                raise ValueError(f"{field} must be an integer")
         if self.depth is not None and not 2 <= self.depth <= 8:
             raise ValueError("depth must be between 2 and 8")
         if self.width < 64 or self.height < 64 or self.width > 4096 or self.height > 4096:
@@ -107,6 +123,26 @@ def draw_branches(layer: Image.Image, tree: Tree, polys: list[np.ndarray], sp: S
     d = ImageDraw.Draw(layer, "RGBA")
     shadow, mid, lit = (_c(c) for c in sp.bark)
     rng = rng_for(seed, 77)
+
+    def fill(color, opacity=alpha):
+        return (*[int(v * 255) for v in color], opacity)
+
+    # All branches share the same seven cylindrical bark shades. Compute
+    # their edges once per strip boundary and reuse each edge on both sides.
+    base_color = fill(mid)
+    strand_color = fill(_mix(mid, lit, 0.25))
+    rim = fill(_mix(lit, np.ones(3), 0.18), int(70 * alpha / 255))
+    nb = 7
+    offsets = np.array([-1.0 + 2.0 * k / nb for k in range(nb + 1)])[:, None, None]
+    dark_side = offsets < 0
+    fractions = np.abs(offsets)
+    shades = []
+    for k in range(nb):
+        tmid = (k + 0.5) / nb
+        lam = float(np.clip(math.cos((tmid - 0.72) * math.pi * 0.95), 0.0, 1.0))
+        col = _mix(shadow, mid, min(1.0, lam * 1.6)) if lam < 0.62 else _mix(mid, lit, (lam - 0.62) / 0.38)
+        shades.append(fill(col))
+
     order = sorted(range(len(tree.branches)), key=lambda i: -tree.branches[i].radii[0])
     for i in order:
         b = tree.branches[i]
@@ -120,28 +156,17 @@ def draw_branches(layer: Image.Image, tree: Tree, polys: list[np.ndarray], sp: S
         # determine which side faces the light
         side = float(np.mean(nrm @ light_dir))
         lit_edge, dark_edge = (left, right) if side > 0 else (right, left)
-        poly = [tuple(p) for p in np.vstack([left, right[::-1]])[:-1]]
-        base_col = mid if b.kind != "strand" else _mix(mid, lit, 0.25)
-        d.polygon(poly, fill=(*[int(v * 255) for v in base_col], alpha))
+        poly = np.concatenate([left, right[::-1]])[:-1].ravel().tolist()
+        d.polygon(poly, fill=strand_color if b.kind == "strand" else base_color)
         if b.kind == "strand":
             continue
-        # cylindrical shading: smooth gradient from the shadowed edge to the lit edge
-        if b.kind == "wood" or b.kind == "root":
-            nb = 7
-            for k in range(nb):
-                f0 = -1.0 + 2.0 * k / nb
-                f1 = -1.0 + 2.0 * (k + 1) / nb
-                e0 = pts + (dark_edge - pts) * (-f0) if f0 < 0 else pts + (lit_edge - pts) * f0
-                e1 = pts + (dark_edge - pts) * (-f1) if f1 < 0 else pts + (lit_edge - pts) * f1
-                strip = [tuple(q) for q in np.vstack([e0, e1[::-1]])[:-1]]
-                tmid = (k + 0.5) / nb  # 0 = shadow edge, 1 = lit edge
-                lam = math.cos((tmid - 0.72) * math.pi * 0.95)  # lambert-like, highlight inset from edge
-                lam = float(np.clip(lam, 0.0, 1.0))
-                col = _mix(shadow, mid, min(1.0, lam * 1.6)) if lam < 0.62 else _mix(mid, lit, (lam - 0.62) / 0.38)
-                d.polygon(strip, fill=(*[int(v * 255) for v in col], alpha))
-        # rim highlight, thin and soft
-        d.line([tuple(q) for q in lit_edge], fill=(*[int(v * 255) for v in _mix(lit, np.ones(3), 0.18)], int(70 * alpha / 255)),
-               width=max(1, int(np.mean(radii) * 0.08)))
+        if b.kind in ("wood", "root"):
+            delta = np.where(dark_side, dark_edge - pts, lit_edge - pts)
+            edges = pts + delta * fractions
+            strips = np.concatenate([edges[:-1], edges[1:, ::-1]], axis=1)[:, :-1]
+            for coords, color in zip(strips.reshape(nb, -1).tolist(), shades, strict=True):
+                d.polygon(coords, fill=color)
+        d.line(lit_edge.ravel().tolist(), fill=rim, width=max(1, int(np.mean(radii) * 0.08)))
         # bark fissures on thicker limbs
         if b.kind == "wood" and b.level <= 1 and np.mean(radii) > 3.0 * scale / 2:
             n_fis = int(min(5, max(1, np.mean(radii) / (3.0 * scale / 2))))
@@ -160,7 +185,7 @@ def draw_branches(layer: Image.Image, tree: Tree, polys: list[np.ndarray], sp: S
         # rounded caps
         r_tip = radii[-1]
         d.ellipse([pts[-1, 0] - r_tip, pts[-1, 1] - r_tip, pts[-1, 0] + r_tip, pts[-1, 1] + r_tip],
-                  fill=(*[int(v * 255) for v in base_col], alpha))
+                  fill=base_color)
 
 
 def _layer_to_float(layer: Image.Image, w: int, h: int) -> tuple[np.ndarray, np.ndarray]:
@@ -265,33 +290,54 @@ def _foliage_positions(scene: Scene, polys, affines, motion: MotionFrame | None)
     return np.asarray(apos), np.asarray(aang)
 
 
+def _dot_rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    # Match the original two-element dot products. Summing a*b can round
+    # differently on NumPy builds with fused multiply-add.
+    return np.fromiter((x.dot(y) for x, y in zip(a, b, strict=True)), dtype=np.float64, count=len(a))
+
+
+def _leaf_lighting(points, center, radius, sun_px):
+    """Batch light calculations, preserving the length and dot-product arithmetic."""
+    topness = np.clip((center[1] - points[:, 1]) / max(radius, 1.0) * 0.5 + 0.5, 0, 1)
+    to_sun = sun_px - points
+    outward = points - center
+    for vector in (to_sun, outward):
+        vector /= (np.sqrt(_dot_rows(vector, vector)) + 1e-6)[:, None]
+    sunface = np.clip(_dot_rows(outward, to_sun), -1, 1) * 0.5 + 0.5
+    return topness, sunface
+
+
 def _draw_foliage(scene: Scene, img: np.ndarray, polys, affines, motion: MotionFrame | None,
                  back: bool, canopy_center: np.ndarray, canopy_radius: float) -> None:
     sp = scene.species
+    items = [it for it in scene.foliage if (it["depth"] < -0.15) == back]
+    if not items:
+        return
+    items.sort(key=lambda it: it["depth"])
     apos, aang = _foliage_positions(scene, polys, affines, motion)
-    items = scene.foliage
     sun = sp.scene.sun
     sun_px = np.array([sun[0] * scene.w, sun[1] * scene.h])
     light_is_moon = sp.scene.exposure < 0.8
-    u = 0.0
-    if motion is not None:
-        u = 0.0
-    order = []
+    anchors = np.fromiter((it["anchor"] for it in items), np.intp, len(items))
+    cosines = np.fromiter(map(math.cos, aang), np.float64, len(aang))[anchors]
+    sines = np.fromiter(map(math.sin, aang), np.float64, len(aang))[anchors]
+    ox, oy = np.asarray([it["off"] for it in items]).T
+    points = apos[anchors]
+    points[:, 0] = points[:, 0] + ox * cosines - oy * sines
+    points[:, 1] = points[:, 1] + ox * sines + oy * cosines
+    topness, facing = _leaf_lighting(points, canopy_center, canopy_radius, sun_px)
+    depth = (np.fromiter((it["depth"] for it in items), np.float64, len(items)) + 1.25) / 2.5
+    tones = np.fromiter((it["tone"] for it in items), np.float64, len(items))
+    bright = 0.55 + 0.30 * depth + 0.18 * topness + 0.20 * facing * depth + 0.08 * tones
+    if back:
+        bright *= 0.86 if sp.foliage == "blossom" else 0.70
+    tints = np.repeat(bright.astype(np.float32)[:, None], 3, axis=1)
+    # Preserve the depth order and species-specific tint precision when compositing.
     for idx, it in enumerate(items):
-        is_back = it["depth"] < -0.15
-        if is_back == back:
-            order.append(idx)
-    order.sort(key=lambda i: items[i]["depth"])
-    palette_dark = _c(sp.leaf_palette[0])
-    for idx in order:
-        it = items[idx]
         ai = it["anchor"]
         a = scene.tree.anchors[ai]
         rot = aang[ai]
-        c, s = math.cos(rot), math.sin(rot)
-        ox, oy = it["off"]
-        px = apos[ai, 0] + ox * c - oy * s
-        py = apos[ai, 1] + ox * s + oy * c
+        px, py = points[idx]
         flut = 0.0
         if motion is not None:
             flut = float(motion.flutter[a.branch]) * 2.2
@@ -300,22 +346,11 @@ def _draw_foliage(scene: Scene, img: np.ndarray, polys, affines, motion: MotionF
         size = int(max(4, round(it["size"])))
         # bucket sizes for cache efficiency
         size = int(round(size / 2.0) * 2)
-        rots = scene.bank.get(it["kind"], size, it["variant"])
-        k = int(round((ang % (2 * math.pi)) / (2 * math.pi) * len(rots))) % len(rots)
-        sprite = rots[k]
-        # lighting: depth shading, height in canopy, sun side
-        depth01 = (it["depth"] + 1.25) / 2.5
-        rel = (canopy_center - np.array([px, py]))
-        topness = np.clip(rel[1] / max(canopy_radius, 1.0) * 0.5 + 0.5, 0, 1)
-        to_sun = sun_px - np.array([px, py])
-        to_sun = to_sun / (np.linalg.norm(to_sun) + 1e-6)
-        outward = np.array([px, py]) - canopy_center
-        outward = outward / (np.linalg.norm(outward) + 1e-6)
-        sunface = float(np.clip(np.dot(outward, to_sun), -1, 1)) * 0.5 + 0.5
-        bright = 0.55 + 0.30 * depth01 + 0.18 * topness + 0.20 * sunface * depth01 + 0.08 * it["tone"]
-        if back:
-            bright *= 0.86 if sp.foliage == "blossom" else 0.70
-        tint = np.array([bright, bright, bright], dtype=np.float32)
+        k = int(round((ang % (2 * math.pi)) / (2 * math.pi) * scene.bank.ANGLES))
+        sprite = scene.bank.rotated(it["kind"], size, it["variant"], k)
+        depth01 = float(depth[idx])
+        sunface = float(facing[idx])
+        tint = tints[idx]
         if back and sp.foliage == "blossom":
             tint = tint * np.array([0.98, 0.86, 0.93])
         if sp.foliage in ("oak",) and sunface > 0.55 and depth01 > 0.5 and not back:
@@ -326,7 +361,6 @@ def _draw_foliage(scene: Scene, img: np.ndarray, polys, affines, motion: MotionF
             tint = tint * 0.8 + np.array([0.55, 0.36, 0.18]) * rim
         if light_is_moon:
             tint = tint * np.array([0.75, 0.82, 1.05])
-        _ = palette_dark, u
         blit(img, sprite, px, py, tint=tint)
 
 
@@ -569,7 +603,8 @@ def render_frame(scene: Scene, motion: MotionFrame | None, t: float = 0.0) -> np
 
 class _SubsetTree:
     def __init__(self, tree: Tree, keep: list[int]) -> None:
-        self.branches = [tree.branches[i] if i in set(keep) else _Hidden(tree.branches[i]) for i in range(len(tree.branches))]
+        indices = set(keep)
+        self.branches = [b if i in indices else _Hidden(b) for i, b in enumerate(tree.branches)]
 
 
 class _Hidden:
@@ -608,61 +643,118 @@ def to_uint8(img: np.ndarray) -> np.ndarray:
     return (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
 
 
+def phase_index(t: float, frames: int) -> int:
+    """Snap to the nearest loop sample, selecting the next sample at a midpoint."""
+    if not 0 <= t <= 1:
+        raise ValueError("still time must be between 0 and 1")
+    if isinstance(frames, bool) or not isinstance(frames, (int, np.integer)) or frames < 1:
+        raise ValueError("frames must be a positive integer")
+    # Compare in phase units so e.g. 0.29 matches the 14.5/50 boundary.
+    index = math.floor(t * frames)
+    if t >= (index + 0.5) / frames:
+        index += 1
+    return index % int(frames)
+
+
+def loop_frame(scene: Scene, motion: list[MotionFrame], index: int) -> np.ndarray:
+    """Keep particle time and branch motion on the same clock."""
+    return render_frame(scene, motion[index], scene.spec.duration * (index / len(motion)))
+
+
 def render_still(spec: RenderSpec, t: float = 0.6) -> np.ndarray:
+    frames = spec.frame_count()
+    idx = phase_index(t, frames)
     scene = Scene(spec)
-    frames = max(1, int(round(spec.duration * spec.fps)))
-    motion = scene.solver.simulate(frames, spec.fps)
-    idx = int(np.clip(round(t * (frames - 1)), 0, frames - 1))
-    return render_frame(scene, motion[idx], t * spec.duration)
+    return render_frame(scene, scene.solver.motion_at(frames, spec.fps, idx), spec.duration * (idx / frames))
 
 
 def iter_frames(spec: RenderSpec):
+    frames = spec.frame_count()
     scene = Scene(spec)
-    frames = max(1, int(round(spec.duration * spec.fps)))
-    motion = scene.solver.simulate(frames, spec.fps)
-    for i in range(frames):
-        yield render_frame(scene, motion[i], i / spec.fps)
+    for i, motion in enumerate(scene.solver.iter_motion(frames, spec.fps)):
+        yield render_frame(scene, motion, spec.duration * (i / frames))
 
 
 def ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
-def save_animation(frames: list[np.ndarray], output: str | Path, fps: float) -> Path:
-    out = Path(output)
+def _check_destination(out: Path) -> None:
+    if out.is_symlink() or (out.exists() and not out.is_file()):
+        raise ValueError("output must be a regular file")
+
+
+@contextmanager
+def _staged_output(out: Path) -> Iterator[Path]:
+    """Keep the existing file and its aliases intact until the new file is complete."""
     out.parent.mkdir(parents=True, exist_ok=True)
+    # Resolve only the parent, before a caller's frame iterator can change directories.
+    out = out.parent.resolve(strict=True) / out.name
+    _check_destination(out)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".canopysim-") as td:
+        staged = Path(td) / ("result" + out.suffix.lower())
+        yield staged
+        _check_destination(out)
+        staged.replace(out)
+
+
+def save_animation(frames: Iterable[np.ndarray], output: str | Path, fps: float) -> Path:
+    """Write consistent H×W RGB frames as normalized floats or exact uint8 samples."""
+    out = Path(output)
     suffix = out.suffix.lower()
-    if suffix == ".png":
-        Image.fromarray(to_uint8(frames[0])).save(out)
-        return out
-    if suffix not in (".gif", ".mp4"):
+    if suffix not in (".png", ".gif", ".mp4"):
         raise ValueError("output must end with .png, .gif or .mp4")
-    if not ffmpeg_available():
+    if not 1 <= fps <= 60:
+        raise ValueError("fps must be between 1 and 60")
+    if suffix != ".png" and not ffmpeg_available():
         raise RuntimeError("ffmpeg was not found on PATH; install ffmpeg for GIF/MP4 output")
-    with tempfile.TemporaryDirectory() as td:
+    # Consume a single-pass stream. Keep the previous file intact on error.
+    with _staged_output(out) as staged:
+        count = 0
+        shape = None
         for i, f in enumerate(frames):
-            Image.fromarray(to_uint8(f)).save(Path(td) / f"frame_{i:05d}.png")
-        seq = str(Path(td) / "frame_%05d.png")
+            if f.ndim != 3 or f.shape[2] != 3 or not f.size or (shape and f.shape != shape):
+                raise ValueError(f"frame {i} must be RGB with consistent dimensions")
+            shape = f.shape
+            if f.dtype == np.uint8:
+                pixels = f
+            elif f.dtype.kind == "f" and np.isfinite(f).all():
+                pixels = to_uint8(f)
+            else:
+                raise ValueError(f"frame {i} must contain finite floats or uint8 RGB")
+            if suffix == ".png":
+                Image.fromarray(pixels).save(staged)
+                return out
+            Image.fromarray(pixels).save(staged.parent / f"frame_{i:05d}.png", compress_level=1)
+            count += 1
+        if not count:
+            raise ValueError("empty frame sequence")
+        # Keep user directory names (including literal '%') out of the FFmpeg pattern.
+        seq = "frame_%05d.png"
         if suffix == ".gif":
             vf = ("split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];"
                   "[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle")
-            cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", seq, "-vf", vf, "-loop", "0", str(out)]
+            delay = math.floor(100 * count / fps + 0.5) - math.floor(100 * (count - 1) / fps + 0.5)
+            cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", seq, "-vf", vf,
+                   "-loop", "0", "-final_delay", str(delay), str(staged)]
         else:
             cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", seq, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                    "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                   str(out)]
-        subprocess.run(cmd, check=True, capture_output=True)
+                   str(staged)]
+        try:
+            subprocess.run(cmd, cwd=staged.parent, check=True, capture_output=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError("ffmpeg failed: " + (exc.stderr or b"").decode(errors="replace")) from exc
+        if not staged.exists() or not staged.stat().st_size:
+            raise RuntimeError("ffmpeg produced no output")
     return out
 
 
 def render_to_file(spec: RenderSpec, output: str | Path, still_t: float = 0.6) -> Path:
-    out = Path(output)
-    if out.suffix.lower() == ".png":
-        out.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(to_uint8(render_still(spec, still_t))).save(out)
-        return out
-    frames = list(iter_frames(spec))
-    return save_animation(frames, out, spec.fps)
+    spec.validate()
+    if Path(output).suffix.lower() == ".png":
+        return save_animation([render_still(spec, still_t)], output, spec.fps)
+    return save_animation(iter_frames(spec), output, spec.fps)
 
 
 _ = (replace, PRESET_NAMES)

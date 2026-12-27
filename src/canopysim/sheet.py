@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from canopysim.presets import PRESET_NAMES, get_species
-from canopysim.render import RenderSpec, Scene, render_frame, to_uint8
+from canopysim.render import RenderSpec, _staged_output, render_still, to_uint8
 
 _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
@@ -31,6 +31,7 @@ def _font(size: int, italic: bool = False) -> ImageFont.ImageFont | ImageFont.Fr
 def render_sheet(tile_width: int = 480, tile_height: int = 640, seed: int | None = None,
                  t: float = 0.25) -> Image.Image:
     """Render the 3x2 showcase sheet with title band and per-tile captions."""
+    RenderSpec(width=tile_width, height=tile_height, seed=seed).validate()
     cols, rows = 3, 2
     margin = int(tile_width * 0.06)
     gap = int(tile_width * 0.035)
@@ -55,11 +56,7 @@ def render_sheet(tile_width: int = 480, tile_height: int = 640, seed: int | None
     for i, key in enumerate(PRESET_NAMES):
         sp = get_species(key)
         spec = RenderSpec(preset=key, seed=seed, width=tile_width, height=tile_height, fps=12, duration=4.0)
-        scene = Scene(spec)
-        frames = 48
-        motion = scene.solver.simulate(frames, 12)
-        idx = int(round(t * (frames - 1)))
-        tile = Image.fromarray(to_uint8(render_frame(scene, motion[idx], idx / 12)))
+        tile = Image.fromarray(to_uint8(render_still(spec, t)))
         c, r = i % cols, i // cols
         x = margin + c * (tile_width + gap)
         y = header + r * (tile_height + caption + gap)
@@ -75,6 +72,6 @@ def render_sheet(tile_width: int = 480, tile_height: int = 640, seed: int | None
 
 def save_sheet(output: str | Path, **kwargs) -> Path:
     out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    render_sheet(**kwargs).save(out)
+    with _staged_output(out) as staged:
+        render_sheet(**kwargs).save(staged)
     return out

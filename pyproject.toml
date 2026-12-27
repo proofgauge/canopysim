@@ -50,3 +50,6 @@ ignore = ["E501"]
 testpaths = ["tests"]
 addopts = "-q"
 pythonpath = ["src"]
+
+[tool.setuptools.package-data]
+canopysim = ["studio.html"]
