@@ -16,17 +16,14 @@ async function main() {
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/*", route =>
       new URL(route.request().url()).origin === root.origin ? route.continue() : route.abort());
-    // Use a small real tree for playback tests, independent of CPU speed.
-    // Set the controls before Studio requests its first frame.
+    // Firefox may intercept metadata before navigation has committed.
+    // Keep the first frame on hold until the new page has its real controls.
+    let allowMetadata;
+    const controlsSet = new Promise(resolve => { allowMetadata = resolve; });
     await page.route(root.origin + "/api/meta", async route => {
-      await page.evaluate(() => {
-        document.querySelector("#depthPreset").checked = false;
-        document.querySelector("#depth").value = "2";
-        document.querySelector("#density").value = "0.25";
-        document.querySelector("#size").value = "720x1280";
-      });
+      await controlsSet;
       await route.continue();
-    });
+    }, {times: 1});
     // Hold the second automatic frame until after the user pauses.
     let next;
     let frames = 0;
@@ -44,6 +41,17 @@ async function main() {
       }
     });
     await page.goto(root.href, {waitUntil:"domcontentloaded"});
+    try {
+      // Use a small real tree for playback tests, independent of CPU speed.
+      await page.evaluate(() => {
+        document.querySelector("#depthPreset").checked = false;
+        document.querySelector("#depth").value = "2";
+        document.querySelector("#density").value = "0.25";
+        document.querySelector("#size").value = "720x1280";
+      });
+    } finally {
+      allowMetadata();
+    }
     await page.waitForLoadState("networkidle", {timeout:12000}).catch(() => {});
     for (const width of [1280, 900, 800, 768, 420, 390, 360, 320]) {
       await page.setViewportSize({width, height: 800});
