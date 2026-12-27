@@ -93,7 +93,17 @@ for frame in iter_frames(spec):           # stream frames yourself
 
 ## Matching a still to an animation
 
-The loop has `N = max(1, round(duration * fps))` samples. Frame `i` uses phase `i/N` for the wind, branch angles, foliage flutter and particle drift. A still snaps to the nearest frame on the circular timeline. Phases 0 and 1 select the same first frame. Playback duration is `N/fps` before GIF centisecond quantisation. Simulation time spans the full requested wind period even when this differs slightly from playback time.
+The loop has `N = max(1, round(duration * fps))` samples. `spec.frame_count()`
+multiplies the decimal values and rounds a half-frame tie to the even count.
+For example, 0.70 seconds at 45 fps gives 31.5 samples, so the saved MP4 has
+32 frames and lasts about 0.711111 seconds.
+
+Zero-based frame `i` uses phase `i/N` for the wind, branch angles, foliage
+flutter and particle drift. A still snaps to the nearest sample on the
+circular timeline and moves forward at an exact midpoint. With 50 frames,
+`--time 0.29` selects index 15. Phases 0 and 1 select the same first frame.
+Playback duration is `N/fps` before GIF centisecond quantisation. Simulation
+time spans the full requested wind period even when playback time differs.
 
 ```python
 import numpy as np
@@ -109,7 +119,15 @@ The original implementation advanced wind before frame zero, sampled particles o
 
 The spring model uses signed quadratic drag, semi-implicit integration at intervals up to 4 ms and a default warm-up of at least three loops and six simulated seconds. This is a visual approximation. The solver does not certify exact periodic equilibrium. Exposed roots stay anchored and zero wind stops foliage flutter. Disable particles as well for a motionless scene.
 
-Animation export consumes one RGB frame at a time. Temporary PNG files require disk space beside the destination. The final path is replaced after successful encoding. For odd MP4 dimensions, H.264 adds a padding pixel at the right or bottom as needed.
+Animation export consumes one RGB frame at a time. Temporary PNG files
+require disk space beside the destination. Stills, animations and proof
+sheets replace the requested file only after a successful write. The output
+itself cannot be a symbolic link. Replacing a hard link keeps the data at
+its other names intact. `save_animation` binds relative destinations before
+reading the first frame, even if the frame generator later changes the
+working directory. Folder names can contain a literal `%`.
+For odd MP4 dimensions, H.264 adds a padding pixel at the right or bottom
+as needed.
 
 ## canopysim studio
 
@@ -119,7 +137,32 @@ canopysim studio --port 8765
 
 Opens a local dark-mode page (stdlib `http.server`, no extra dependencies) with a species picker, lighting / season selector, wind, gustiness, seed, branching-depth and foliage-density sliders, a particle toggle, a live looping preview, and PNG / GIF / MP4 export at several sizes including vertical 9:16.
 
-Pause the preview before saving a PNG to capture the displayed phase. The preview and PNG share a 12 fps timeline. GIF and MP4 sample a complete cycle at 15 and 24 fps respectively. Different output sizes can change rasterisation details.
+Pause or drag **Preview frame** to select a still. The slider starts at 1.
+Frame 13 in a four-second loop uses phase `12/48 = 0.25`. **Refresh still**
+retries the selected frame. Export waits for a valid preview of the current
+settings. A late playback frame cannot move the selection after pausing.
+Changing the duration snaps the selection to the nearest phase of the new loop.
+
+The preview and PNG share a 12 fps timeline. Live preview speed depends on
+the CPU. GIF and MP4 sample a complete cycle at 15 and 24 fps respectively.
+Studio shows the resulting counts and playback times. For a 1.5-second
+request, the GIF contains 22 frames spanning 1.47 seconds and the MP4
+contains 36 frames spanning 1.5 seconds. Different output sizes can change
+rasterisation details, and GIF players may impose a minimum frame delay.
+
+### Verify a short clip
+
+With the development dependencies installed, run these commands from the
+repository root. FFmpeg and ffprobe enable the encoded-file checks. Node.js
+enables the simulated pause, retry and late-response checks.
+
+```sh
+python -m pytest -q tests/test_playback_and_saving.py
+canopysim render -p summer-oak --depth 2 --density 0.2 -r 97x65 --duration 0.7 --fps 45 -o short.mp4
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height,nb_frames,duration short.mp4
+```
+
+Expect 98×66 pixels, 32 frames and about 0.711111 seconds.
 
 ## Working with long loops
 
@@ -157,8 +200,28 @@ To check the layout locally, start `canopysim studio` on the loopback address.
 With Node.js, Playwright and Chromium installed, run the command below in a
 second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
 The test checks the actual page at eight widths from 320 to 1280 pixels.
+It also uses a depth-two tree in portrait mode to pause playback during a request, check recovery from a failed
+preview and verify the selected time and the downloaded PNG dimensions.
+Set `STUDIO_BROWSER` to `webkit` or `firefox` to use another installed browser.
 Playwright is only needed for this test.
 
 ```sh
 node tests/check-studio.cjs "$STUDIO_URL"
 ```
+
+### Rendering many leaves on a CPU
+
+Bark strips reuse their shared edges. Leaves share lighting calculations
+within each layer. A cold sprite cache draws only the requested brush
+variant. The renderer builds each of its 24 angles on first use, then
+reuses that orientation across frames. The seed, depth ordering,
+lighting model and available variants remain the same. A small viewport
+can still contain thousands of leaves.
+
+```sh
+python -m pytest -q tests/test_render_work.py
+```
+
+These checks cover the number of brush builds, lighting values and
+overlapping bark edges. Performance also depends on foliage density,
+frame size and reuse of the sprite cache.

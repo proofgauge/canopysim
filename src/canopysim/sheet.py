@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from canopysim.presets import PRESET_NAMES, get_species
-from canopysim.render import RenderSpec, render_still, to_uint8
+from canopysim.render import RenderSpec, _staged_output, render_still, to_uint8
 
 _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
@@ -31,6 +31,7 @@ def _font(size: int, italic: bool = False) -> ImageFont.ImageFont | ImageFont.Fr
 def render_sheet(tile_width: int = 480, tile_height: int = 640, seed: int | None = None,
                  t: float = 0.25) -> Image.Image:
     """Render the 3x2 showcase sheet with title band and per-tile captions."""
+    RenderSpec(width=tile_width, height=tile_height, seed=seed).validate()
     cols, rows = 3, 2
     margin = int(tile_width * 0.06)
     gap = int(tile_width * 0.035)
@@ -71,6 +72,6 @@ def render_sheet(tile_width: int = 480, tile_height: int = 640, seed: int | None
 
 def save_sheet(output: str | Path, **kwargs) -> Path:
     out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    render_sheet(**kwargs).save(out)
+    with _staged_output(out) as staged:
+        render_sheet(**kwargs).save(staged)
     return out

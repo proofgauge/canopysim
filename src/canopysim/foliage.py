@@ -280,7 +280,7 @@ def pad_sprite(size: int, color: RGB, variant: int) -> Image.Image:
 
 
 class SpriteBank:
-    """Pre-rendered, rotated foliage sprites for one species."""
+    """Paint a brush once and cache its rotations as they are used."""
 
     ANGLES = 24
 
@@ -288,38 +288,47 @@ class SpriteBank:
         self.sp = sp
         self.unit = unit
         self.cache: dict[tuple, list[np.ndarray]] = {}
+        self._partial: dict[tuple, tuple[Image.Image, dict[int, np.ndarray]]] = {}
 
-    def _base_sprites(self, kind: str, size: int) -> list[Image.Image]:
+    def _base_sprite(self, kind: str, size: int, variant: int) -> Image.Image:
+        """Build only the requested variant. Each sprite owns its seeded generator."""
         sp = self.sp
-        pal = [hex_rgb(c) for c in sp.leaf_palette]
-        acc = [hex_rgb(c) for c in sp.leaf_accent]
-        out = []
+        pal = sp.leaf_palette
+        v = variant % (5 if kind in ("needle", "pad") else 6)
         if kind == "blossom":
-            for v in range(6):
-                out.append(blossom_sprite(size, pal[v % len(pal)], acc[v % len(acc)], v))
-        elif kind == "needle":
-            for v in range(5):
-                out.append(needle_sprite(size, pal[1 + v % (len(pal) - 1)], v, snow=sp.snow))
-        elif kind == "pad":
-            for v in range(5):
-                out.append(pad_sprite(size, pal[2 + v % (len(pal) - 2)], v))
-        else:
-            k = {"leaf-cluster": sp.foliage, "willow": "willow"}[kind]
-            for v in range(6):
-                out.append(leaf_sprite(k, size, pal[v % len(pal)], v))
-        return out
+            accent = hex_rgb(sp.leaf_accent[v % len(sp.leaf_accent)])
+            return blossom_sprite(size, hex_rgb(pal[v % len(pal)]), accent, v)
+        if kind == "needle":
+            return needle_sprite(size, hex_rgb(pal[1 + v % (len(pal) - 1)]), v, snow=sp.snow)
+        if kind == "pad":
+            return pad_sprite(size, hex_rgb(pal[2 + v % (len(pal) - 2)]), v)
+        leaf = {"leaf-cluster": sp.foliage, "willow": "willow"}[kind]
+        return leaf_sprite(leaf, size, hex_rgb(pal[v % len(pal)]), v)
+
+    def rotated(self, kind: str, size: int, variant: int, index: int) -> np.ndarray:
+        """Return one of the evenly spaced orientations, wrapping full turns."""
+        key = (kind, size, variant)
+        index %= self.ANGLES
+        if key in self.cache:
+            return self.cache[key][index]
+        if key not in self._partial:
+            self._partial[key] = self._base_sprite(kind, size, variant), {}
+        img, angles = self._partial[key]
+        if index not in angles:
+            a = 360.0 * index / self.ANGLES
+            r = img.rotate(a, resample=Image.BICUBIC, expand=True)
+            angles[index] = np.asarray(r, dtype=np.float32) / 255.0
+            if len(angles) == self.ANGLES:
+                self.cache[key] = [angles[i] for i in range(self.ANGLES)]
+                del self._partial[key]
+        return angles[index]
 
     def get(self, kind: str, size: int, variant: int) -> list[np.ndarray]:
+        """Return all rotations in the original order for callers needing a full set."""
         key = (kind, size, variant)
         if key not in self.cache:
-            sprites = self._base_sprites(kind, size)
-            img = sprites[variant % len(sprites)]
-            rots = []
             for i in range(self.ANGLES):
-                a = 360.0 * i / self.ANGLES
-                r = img.rotate(a, resample=Image.BICUBIC, expand=True)
-                rots.append(np.asarray(r, dtype=np.float32) / 255.0)
-            self.cache[key] = rots
+                self.rotated(kind, size, variant, i)
         return self.cache[key]
 
 

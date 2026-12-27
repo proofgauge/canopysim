@@ -29,6 +29,10 @@
   .view img { display:block; max-height:72vh; max-width:100%; }
   .status { position:absolute; top:10px; right:12px; background:rgba(0,0,0,.55); padding:3px 9px; border-radius:99px; font-size:12px; color:var(--muted); }
   .controls { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
+  .timeline { width:min(440px, 100%); }
+  .timeline input { margin:8px 0 0; }
+  .timeline p { margin:6px 0 0; overflow-wrap:anywhere; }
+  .stage { min-width:0; }
   button.act { background:#22262f; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:9px 16px; cursor:pointer; }
   button.act.primary { background:var(--accent); color:#1a140c; border-color:var(--accent); font-weight:600; }
   button.act:disabled { opacity:.5; cursor:progress; }
@@ -63,7 +67,7 @@
     <input type="range" id="gustiness" min="0" max="1" step="0.02" value="0.5">
 
     <label for="seed">Seed</label>
-    <div style="display:flex; gap:8px"><input type="number" id="seed" value=""><button class="act" id="randSeed" title="random seed">🎲</button></div>
+    <div style="display:flex; gap:8px"><input type="number" id="seed" step="1" value="" placeholder="preset"><button class="act" id="randSeed" title="random seed">🎲</button></div>
 
     <div class="row"><label for="depth">Branching depth</label><output for="depth" id="depthOut">preset</output></div>
     <input type="range" id="depth" min="2" max="8" step="1" value="5">
@@ -89,12 +93,19 @@
   </aside>
   <section class="stage">
     <div class="view"><img id="preview" alt="preview"><div class="status" id="status">rendering…</div></div>
+    <div class="timeline">
+      <div class="row"><label for="position">Preview frame</label><output id="positionOut" for="position">1 / 48</output></div>
+      <input type="range" id="position" min="1" max="48" value="1" step="1">
+      <p class="hint">Drag to pause and select a PNG frame on the 12 fps timeline. GIF and MP4 use the whole loop.</p>
+      <p class="hint" id="timing"></p>
+      <p id="notice" role="status"></p>
+    </div>
     <div class="controls">
       <button class="act" id="play">⏸ Pause</button>
       <button class="act" id="still">Refresh still</button>
-      <button class="act primary" data-export="png">Export PNG</button>
-      <button class="act primary" data-export="gif">Export GIF</button>
-      <button class="act primary" data-export="mp4">Export MP4</button>
+      <button class="act primary" data-export="png" disabled>Export PNG</button>
+      <button class="act primary" data-export="gif" disabled>Export GIF</button>
+      <button class="act primary" data-export="mp4" disabled>Export MP4</button>
     </div>
   </section>
 </main>
@@ -102,12 +113,32 @@
 const $ = (id) => document.getElementById(id);
 let preset = "sakura-breeze";
 let playing = true;
-let u = 0, shownPhase = 0;
-let busy = false;
-let pending = false;
+let shownPhase = 0, displayed = null;
+let busy = false, exporting = false;
+let pending = null, timer = null, revision = 0;
 let meta = null;
+const buttons = document.querySelectorAll("[data-export]");
+const count = () => Math.round(12 * Number($("duration").value));
+const index = () => Number($("position").value) - 1;
+
+function updateControls() {
+  $("play").textContent = playing ? "⏸ Pause" : "▶ Play";
+  for (const btn of buttons) {
+    btn.disabled = exporting || !displayed || (btn.dataset.export !== "png" && !meta.ffmpeg);
+  }
+}
+
+function selectFrame(i) {
+  $("position").max = count();
+  $("position").value = i + 1;
+  $("positionOut").textContent = (i + 1) + " / " + count();
+}
 
 function params(extra = {}) {
+  const seed = $("seed");
+  if (!seed.checkValidity() || (seed.value && !/^[+-]?\d+$/.test(seed.value))) {
+    throw new Error("Enter an integer seed or leave it blank to use the preset.");
+  }
   const [w, h] = $("size").value.split("x");
   const p = new URLSearchParams({
     preset, lighting: $("lighting").value, wind: $("wind").value, gustiness: $("gustiness").value,
@@ -124,32 +155,96 @@ function labels() {
   $("densityOut").textContent = Number($("density").value).toFixed(2);
   $("durOut").textContent = $("duration").value;
   $("depthOut").textContent = $("depthPreset").checked ? "preset" : $("depth").value;
+  const seconds = Number($("duration").value);
+  const samples = seconds * 15;
+  // Half-second duration steps can land on a tie. Match Python's nearest even count.
+  const gif = samples % 2 === 0.5 ? Math.floor(samples) : Math.round(samples);
+  $("timing").textContent = meta.ffmpeg
+    ? "GIF " + gif + " frames at 15 fps (" + (gif / 15).toFixed(2) + " s) · MP4 " +
+      seconds * 24 + " frames at 24 fps (" + seconds + " s)"
+    : "Install FFmpeg and restart Studio for GIF and MP4 export.";
+}
+
+function requestFrame(i, advancing = false) {
+  clearTimeout(timer);
+  pending = { i, revision: ++revision };
+  if (!advancing) {
+    displayed = null;
+    selectFrame(i);
+    updateControls();
+  }
+  if (!busy) frame();
 }
 
 async function frame() {
-  if (busy) { pending = true; return; }
+  const job = pending;
+  pending = null;
   busy = true;
   $("status").textContent = "rendering…";
-  const phase = u;
-  const url = "/api/frame.png?" + params({ u: phase, pw: "440" }).toString();
+  const phase = job.i / count();
+  let url;
   try {
-    const res = await fetch(url);
+    const p = params({u: phase, pw: "440"});
+    const res = await fetch("/api/frame.png?" + p.toString());
     if (!res.ok) throw new Error(await res.text());
     const blob = await res.blob();
-    shownPhase = phase;
+    if (job.revision !== revision) return;
+    const image = new Image();
+    url = URL.createObjectURL(blob);
+    image.src = url;
+    await image.decode();
+    if (job.revision !== revision) return;
     const old = $("preview").src;
-    $("preview").src = URL.createObjectURL(blob);
-    if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+    $("preview").src = url;
+    url = null;
+    if (old?.startsWith("blob:")) URL.revokeObjectURL(old);
+    displayed = p;
+    shownPhase = phase;
+    selectFrame(job.i);
     $("status").textContent = playing ? "live" : "paused";
+    $("notice").textContent = "";
+    if (playing) timer = setTimeout(() => requestFrame((job.i + 1) % count(), true), 30);
   } catch (e) {
-    $("status").textContent = "error: " + e.message;
+    if (job.revision !== revision) return;
+    playing = false;
+    displayed = null;
+    const old = $("preview").src;
+    $("preview").removeAttribute("src");
+    if (old?.startsWith("blob:")) URL.revokeObjectURL(old);
+    $("status").textContent = "paused";
+    $("notice").textContent = "Preview failed. " + e.message + " Use Refresh still to retry.";
+  } finally {
+    if (url) URL.revokeObjectURL(url);
+    busy = false;
+    updateControls();
+    if (pending) frame();
   }
-  busy = false;
-  if (pending) { pending = false; frame(); }
-  else if (playing) { u = (phase + 1 / Math.round(12 * Number($("duration").value))) % 1; setTimeout(() => { if (playing) frame(); }, 30); }
 }
 
-function restart() { labels(); frame(); }
+function pause() {
+  playing = false;
+  clearTimeout(timer);
+  if (displayed) {
+    // A playback request already in flight must not move a paused frame.
+    ++revision;
+    pending = null;
+    $("status").textContent = "paused";
+  }
+  updateControls();
+}
+
+function resume() {
+  playing = true;
+  updateControls();
+  if (displayed) requestFrame((index() + 1) % count(), true);
+  else if (!busy) requestFrame(index());
+}
+
+function restart() {
+  labels();
+  // Snap to the closest phase on the new timeline if the loop length changed.
+  requestFrame(Math.round(index() * count() / Number($("position").max)) % count());
+}
 
 async function init() {
   meta = await (await fetch("/api/meta")).json();
@@ -163,17 +258,26 @@ async function init() {
     box.appendChild(b);
   }
   for (const l of meta.lighting) { const o = document.createElement("option"); o.value = l; o.textContent = l; $("lighting").appendChild(o); }
-  document.querySelectorAll("input, select").forEach(el => el.addEventListener("input", restart));
+  document.querySelectorAll("input, select").forEach(el => {
+    if (el.id !== "position") el.addEventListener("input", restart);
+  });
+  $("position").oninput = () => { pause(); requestFrame(index()); };
   $("randSeed").onclick = () => { $("seed").value = Math.floor(Math.random() * 100000); restart(); };
-  $("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "⏸ Pause" : "▶ Play"; if (playing) frame(); else $("status").textContent = "paused"; };
-  $("still").onclick = () => frame();
-  document.querySelectorAll("[data-export]").forEach(btn => btn.onclick = async () => {
+  $("play").onclick = () => playing ? pause() : resume();
+  $("still").onclick = () => { pause(); requestFrame(index()); };
+  buttons.forEach(btn => btn.onclick = async () => {
+    if (btn.disabled || !displayed || exporting) return;
     const ext = btn.dataset.export;
-    const wasPlaying = playing; playing = false;
-    document.querySelectorAll("[data-export]").forEach(b => b.disabled = true);
+    const wasPlaying = playing;
+    exporting = true;
+    pause();
+    const savedRevision = revision;
     btn.textContent = "Rendering…";
     try {
-      const p = params({ u: shownPhase, fps: ext === "png" ? "12" : ext === "gif" ? "15" : "24" });
+      const p = new URLSearchParams(displayed);
+      p.delete("pw");
+      p.set("u", shownPhase);
+      p.set("fps", ext === "png" ? "12" : ext === "gif" ? "15" : "24");
       const res = await fetch("/api/export." + ext + "?" + p.toString());
       if (!res.ok) throw new Error(await res.text());
       const a = document.createElement("a");
@@ -183,13 +287,14 @@ async function init() {
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     } catch (e) { alert("Export failed: " + e.message); }
     btn.textContent = "Export " + ext.toUpperCase();
-    document.querySelectorAll("[data-export]").forEach(b => b.disabled = false);
-    playing = wasPlaying; if (playing) frame();
+    exporting = false;
+    updateControls();
+    if (wasPlaying && savedRevision === revision) resume();
   });
   labels();
-  frame();
+  requestFrame(0);
 }
-init();
+init().catch(e => { $("notice").textContent = "Studio could not start. " + e.message; });
 </script>
 </body>
 </html>

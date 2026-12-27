@@ -90,7 +90,7 @@ def _scene_for(spec: RenderSpec) -> tuple[Scene, list | None]:
             _SCENE_CACHE.move_to_end(key)
             return _SCENE_CACHE[key]
     scene = Scene(spec)
-    frames = max(1, int(round(spec.duration * spec.fps)))
+    frames = spec.frame_count()
     # Two float64 vectors per frame. Large previews seek on demand.
     size = frames * len(scene.tree.branches) * 16
     motion = scene.solver.simulate(frames, spec.fps) if size <= _MAX_MOTION_BYTES else None
@@ -105,7 +105,7 @@ def preview_png(query: str) -> bytes:
     q = parse_qs(query)
     pw = int(np.clip(_f(q, "pw", 420), 96, 1280))
     spec = spec_from_query(query, width=pw)
-    frames = max(1, round(spec.duration * spec.fps))
+    frames = spec.frame_count()
     idx = phase_index(_f(q, "u", 0.6), frames)
     with _RENDER_LOCK:
         scene, motion = _scene_for(spec)
